@@ -2,6 +2,7 @@ export default async function handler(req, res) {
   const storeDomain = process.env.SHOPIFY_STORE_DOMAIN
   const adminToken = process.env.SHOPIFY_ADMIN_API_TOKEN
   const collectionTitle = (req.query.collection_title || 'Merchant Center Feed').toString()
+  const collectionIdParam = req.query.collection_id ? String(req.query.collection_id) : null
 
   if (!storeDomain || !adminToken) {
     res.status(500).json({ error: 'Missing SHOPIFY_STORE_DOMAIN or SHOPIFY_ADMIN_API_TOKEN' })
@@ -18,21 +19,15 @@ export default async function handler(req, res) {
 
   try {
     const currency = await getShopCurrency(baseUrl, apiVersion, headers)
-    const collection = await getCollectionByTitle(baseUrl, apiVersion, headers, collectionTitle)
+    const collection = collectionIdParam
+      ? { id: Number(collectionIdParam) }
+      : await getCollectionByTitle(baseUrl, apiVersion, headers, collectionTitle)
     if (!collection) {
       res.status(404).json({ error: 'Collection not found', title: collectionTitle })
       return
     }
 
-    const productIds = await getProductIdsForCollection(baseUrl, apiVersion, headers, collection.id)
-    if (productIds.length === 0) {
-      const xml = buildFeedXml([], storeDomain, currency)
-      res.setHeader('Content-Type', 'application/xml')
-      res.status(200).send(xml)
-      return
-    }
-
-    const products = await getProductsByIds(baseUrl, apiVersion, headers, productIds)
+    const products = await getProductsForCollection(baseUrl, apiVersion, headers, collection.id)
     const xml = buildFeedXml(products, storeDomain, currency)
     res.setHeader('Content-Type', 'application/xml')
     res.status(200).send(xml)
@@ -49,41 +44,34 @@ async function getShopCurrency(baseUrl, apiVersion, headers) {
 }
 
 async function getCollectionByTitle(baseUrl, apiVersion, headers, title) {
-  const resp = await fetch(`${baseUrl}/admin/api/${apiVersion}/custom_collections.json?title=${encodeURIComponent(title)}&limit=1`, { headers })
-  if (!resp.ok) throw new Error('Collection request failed')
-  const data = await resp.json()
-  const col = data && data.custom_collections && data.custom_collections.length ? data.custom_collections[0] : null
-  return col || null
+  const u = encodeURIComponent(title)
+  const cResp = await fetch(`${baseUrl}/admin/api/${apiVersion}/custom_collections.json?title=${u}&limit=1`, { headers })
+  if (!cResp.ok) throw new Error('Custom collections request failed')
+  const cData = await cResp.json()
+  if (cData && cData.custom_collections && cData.custom_collections.length) return cData.custom_collections[0]
+
+  const sResp = await fetch(`${baseUrl}/admin/api/${apiVersion}/smart_collections.json?title=${u}&limit=1`, { headers })
+  if (!sResp.ok) throw new Error('Smart collections request failed')
+  const sData = await sResp.json()
+  const sCol = sData && sData.smart_collections && sData.smart_collections.length ? sData.smart_collections[0] : null
+  return sCol || null
 }
 
-async function getProductIdsForCollection(baseUrl, apiVersion, headers, collectionId) {
-  let url = `${baseUrl}/admin/api/${apiVersion}/collects.json?collection_id=${collectionId}&limit=250`
-  const ids = []
+async function getProductsForCollection(baseUrl, apiVersion, headers, collectionId) {
+  let url = `${baseUrl}/admin/api/${apiVersion}/products.json?collection_id=${collectionId}&limit=250`
+  const products = []
   while (true) {
     const resp = await fetch(url, { headers })
-    if (!resp.ok) throw new Error('Collects request failed')
+    if (!resp.ok) throw new Error('Products by collection request failed')
     const data = await resp.json()
-    const batch = (data.collects || []).map(c => c.product_id)
-    ids.push(...batch)
+    products.push(...(data.products || []))
     const link = resp.headers.get('link') || ''
     const isNext = link.includes('rel="next"')
     if (!isNext) break
     const m = link.match(/page_info=([^>;]+)/)
     if (!m) break
     const pageInfo = m[1]
-    url = `${baseUrl}/admin/api/${apiVersion}/collects.json?collection_id=${collectionId}&limit=250&page_info=${pageInfo}`
-  }
-  return ids
-}
-
-async function getProductsByIds(baseUrl, apiVersion, headers, ids) {
-  const products = []
-  for (let i = 0; i < ids.length; i += 50) {
-    const chunk = ids.slice(i, i + 50)
-    const resp = await fetch(`${baseUrl}/admin/api/${apiVersion}/products.json?ids=${chunk.join(',')}`, { headers })
-    if (!resp.ok) throw new Error('Products request failed')
-    const data = await resp.json()
-    products.push(...(data.products || []))
+    url = `${baseUrl}/admin/api/${apiVersion}/products.json?collection_id=${collectionId}&limit=250&page_info=${pageInfo}`
   }
   return products
 }
